@@ -1,0 +1,11 @@
+{
+  "name": "focus-timer-checks",
+  "private": true,
+  "scripts": {
+    "build": "bun tools.js build",
+    "dev": "bun tools.js dev"
+  },
+  "devDependencies": {
+    "puppeteer-core": "24.37.5"
+  }
+}
