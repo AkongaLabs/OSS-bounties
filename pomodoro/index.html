@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Focus timer</title>
+<style>
+  :root { color-scheme:light; font: 100% system-ui,sans-serif; color:#202f2b; background:#f8f6ed; }
+  * { box-sizing:border-box }
+  body { margin:0; min-height:100svh; display:grid; place-items:center; padding:1.5rem 1rem }
+  main { width:min(100%,22rem); text-align:center }
+  h1 { display:flex; align-items:center; justify-content:center; gap:.6rem; margin:0 0 1.25rem; font-size:1.25rem; letter-spacing:-.035em }
+  h1::before { content:""; width:1rem; height:1rem; background:#df542d; border-radius:50%; box-shadow:inset -4px -3px 0 #bd391d }
+  .dial { position:relative; display:grid; place-items:center; aspect-ratio:1; margin:0 auto 1.25rem; width:min(100%,42vh); min-width:min(15rem,100%); container-type:inline-size }
+  svg { position:absolute; inset:0; width:100%; height:100%; transform:rotate(-90deg); fill:none }
+  #arc { stroke:#d54a21; stroke-linecap:round }
+  .face { z-index:1 }
+  #clock { display:block; line-height:1.25; font-size:19cqi; letter-spacing:-.06em; font-weight:620; font-variant-numeric:tabular-nums }
+  #state { font-size:.8rem; font-weight:700; text-transform:uppercase; letter-spacing:.14em; color:#51605a }
+  [data-phase="done"] #state { color:#126342 }
+  [data-phase="done"] #arc { stroke:#16815c }
+  .length { display:flex; align-items:center; justify-content:space-between; padding:.35rem .35rem .35rem 1rem; border:1px solid #b5b7ab; border-radius:.9rem; background:#fffef8; font-weight:550 }
+  input,button { font:inherit; color:inherit; border:0; border-radius:.65rem }
+  input { padding:.6rem; width:6rem; background:#edece1; font-weight:650; text-align:center; font-size:1.1rem }
+  input:disabled { color:#545d56; opacity:1 }
+  [aria-invalid="true"] { box-shadow:inset 0 0 0 2px #a12f13 }
+  button { padding:.9rem 1rem; background:#203e34; color:white; font-weight:650; width:100%; margin-top:.75rem; border-radius:.9rem; cursor:pointer }
+  button:hover { background:#10583c }
+  :focus-visible { outline:3px solid #2b5ea6; outline-offset:4px }
+  p { font-size:.875rem; line-height:1.45; color:#505b51; margin:.75rem 0 0 }
+  #notice { min-height:2.9em }
+  #error,#warning { color:#922b10 }
+  p:empty:not(#notice) { display:none }
+</style>
+</head>
+<body>
+<main data-phase="ready">
+  <h1>Focus timer</h1>
+  <div class="dial">
+    <svg viewBox="0 0 240 240" aria-hidden="true">
+      <circle cx="120" cy="120" r="114" stroke="#e4e2d6" stroke-width="6"/>
+      <circle id="arc" cx="120" cy="120" r="114" pathLength="1" stroke-width="6" stroke-dasharray="1 1"/>
+      <circle cx="120" cy="120" r="101" pathLength="60" stroke="#9ea598" stroke-dasharray=".13 .87" stroke-width="4"/>
+      <circle cx="120" cy="120" r="99" pathLength="12" stroke="#51605a" stroke-dasharray=".035 .965" stroke-width="8"/>
+    </svg>
+    <div class="face">
+      <span id="clock" role="timer" aria-label="Time remaining">25:00</span>
+      <span id="state" role="status">Ready</span>
+    </div>
+  </div>
+  <div class="length">
+    <label for="minutes">Minutes</label>
+    <input id="minutes" type="number" min="1" max="999" step="1" value="25" required aria-describedby="error">
+  </div>
+  <p id="error" role="alert"></p>
+  <button type="button" aria-keyshortcuts="Space">Start</button>
+  <p id="notice">Press Space to start or pause.<br>Keep this tab open and unmuted.</p>
+  <p id="warning" role="alert"></p>
+</main>
+<script>
+'use strict';
+const main = document.querySelector('main');
+const minutes = document.querySelector('#minutes');
+const button = document.querySelector('button');
+const clock = document.querySelector('#clock');
+const arc = document.querySelector('#arc');
+const state = document.querySelector('#state');
+const notice = document.querySelector('#notice');
+const warning = document.querySelector('#warning');
+const error = document.querySelector('#error');
+
+let total = 25 * 60000;
+let left = total;
+let deadline = 0;
+let interval;
+let context;
+let alarm;
+let alarmTime;
+let notification;
+
+function phase(name, label, action, hint) {
+  main.dataset.phase = name;
+  state.textContent = label;
+  button.textContent = action;
+  notice.textContent = hint;
+  minutes.disabled = name === 'running';
+}
+
+function display() {
+  const seconds = Math.ceil(left / 1000);
+  const two = n => String(n).padStart(2, '0');
+  clock.textContent = two(Math.floor(seconds / 60)) + ':' + two(seconds % 60);
+  arc.style.strokeDashoffset = 1 - left / total;
+  document.title = main.dataset.phase === 'done' ? 'Time’s up! · Focus timer' : clock.textContent + ' · Focus timer';
+}
+
+function readMinutes() {
+  const value = minutes.valueAsNumber;
+  const valid = Number.isInteger(value) && value >= 1 && value <= 999;
+  minutes.setAttribute('aria-invalid', String(!valid));
+  error.textContent = valid ? '' : 'Enter a whole number from 1 to 999 minutes.';
+  return valid ? value * 60000 : 0;
+}
+
+function soundHelp() {
+  warning.textContent = 'Sound unavailable. In Chrome, open site settings, allow Sound, then pause and resume or start again. Check the tab is unmuted.';
+}
+
+function cancelAlarm() {
+  if (!alarm) return;
+  alarm.onended = null;
+  alarm.stop();
+  alarm.disconnect();
+  alarm = null;
+}
+
+// Queue the beep on the audio clock during the user gesture. A background
+// tab may run its next JavaScript callback well after the deadline.
+function scheduleAlarm() {
+  warning.textContent = '';
+  try {
+    if (!context || context.state === 'closed') context = new AudioContext();
+    const audio = context;
+    const resumed = audio.resume();
+    const beep = audio.createOscillator();
+    const envelope = audio.createGain();
+    const when = audio.currentTime + Math.max(0, deadline - Date.now()) / 1000;
+    beep.frequency.value = 740;
+    envelope.gain.value = 0;
+    for (const offset of [0, 0.38]) {
+      const t = when + offset;
+      envelope.gain.setValueAtTime(0, t);
+      envelope.gain.linearRampToValueAtTime(0.22, t + 0.012);
+      envelope.gain.exponentialRampToValueAtTime(0.0001, t + 0.30);
+    }
+    beep.connect(envelope).connect(audio.destination);
+    beep.onended = () => {
+      if (alarm !== beep) return;
+      alarm = null;
+      tick();
+    };
+    beep.start(when);
+    beep.stop(when + 0.7);
+    alarm = beep;
+    alarmTime = when;
+    const check = () => {
+      if (alarm === beep && audio.state !== 'running') soundHelp();
+    };
+    resumed.then(check, check);
+    setTimeout(check, 600);
+    audio.onstatechange = check;
+  } catch {
+    soundHelp();
+  }
+}
+
+function tick() {
+  if (main.dataset.phase !== 'running') return;
+  left = Math.max(0, deadline - Date.now());
+  // A suspended or busy audio device can fall behind the wall clock.
+  // Correct only a future beep. Never retrigger one already playing.
+  if (alarm && context.state === 'running') {
+    const audioLeft = (alarmTime - context.currentTime) * 1000;
+    if (audioLeft > 100 && Math.abs(audioLeft - left) > 120) {
+      cancelAlarm();
+      scheduleAlarm();
+    }
+  }
+  if (left === 0) {
+    clearInterval(interval);
+    left = total;
+    phase('done', 'Time’s up!', 'Start again', 'Timer reset. No beep? Unmute this tab and allow Sound in Chrome site settings.');
+    if (!context || context.state !== 'running') soundHelp();
+    if (document.hidden && window.Notification?.permission === 'granted') {
+      try {
+        notification = new Notification('Time’s up!', {body:'Your focus session is complete.', silent:true});
+      } catch { /* The title and status remain available. */ }
+    }
+  }
+  display();
+}
+
+function toggle() {
+  if (main.dataset.phase === 'running') {
+    tick();
+    if (main.dataset.phase === 'done') return;
+    clearInterval(interval);
+    cancelAlarm();
+    phase('paused', 'Paused', 'Resume', 'Resume to continue. Changing minutes resets the timer.');
+    return;
+  }
+  if (!readMinutes()) {
+    minutes.focus();
+    return;
+  }
+  if (main.dataset.phase !== 'paused') left = total = minutes.valueAsNumber * 60000;
+  notification?.close();
+  cancelAlarm();
+  deadline = Date.now() + left;
+  phase('running', 'Running', 'Pause', 'Keep this tab open and unmuted. Space pauses the timer.');
+  scheduleAlarm();
+  interval = setInterval(tick, 250);
+  display();
+}
+
+minutes.addEventListener('input', () => {
+  cancelAlarm();
+  const value = readMinutes();
+  phase('ready', 'Ready', 'Start', 'Press Space to start or pause.');
+  if (value) {
+    left = total = value;
+    display();
+  } else {
+    clock.textContent = '–:––';
+    document.title = 'Focus timer';
+  }
+});
+button.addEventListener('click', toggle);
+document.addEventListener('keydown', event => {
+  if (event.code !== 'Space' || event.altKey || event.ctrlKey || event.metaKey) return;
+  event.preventDefault();
+  if (!event.repeat) toggle();
+});
+document.addEventListener('visibilitychange', tick);
+window.addEventListener('pageshow', tick);
+</script>
+</body>
+</html>
